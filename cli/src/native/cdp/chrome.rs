@@ -1683,25 +1683,11 @@ pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<(u16, String)> 
 }
 
 pub async fn auto_connect_cdp() -> Result<String, String> {
-    let user_data_dirs = get_chrome_user_data_dirs();
-
-    for dir in &user_data_dirs {
-        if let Some((port, ws_path)) = read_devtools_active_port(dir) {
-            match resolve_cdp_from_active_port(port, &ws_path).await {
-                Ok(ws_url) => return Ok(ws_url),
-                // Chrome is alive and still showing the permission prompt.
-                // Probing further would open another prompt (#1365).
-                Err(ActivePortError::AwaitingApproval) => {
-                    return Err(format!(
-                        "Chrome is waiting for remote-debugging approval on port {}. Approve the prompt in Chrome and retry.",
-                        port
-                    ));
-                }
-                Err(ActivePortError::Unreachable(_)) => {}
-            }
-            // Port is dead — remove the stale file so future runs skip it.
-            let stale = dir.join("DevToolsActivePort");
-            let _ = std::fs::remove_file(&stale);
+    for dir in &get_chrome_user_data_dirs() {
+        match try_active_port(dir).await {
+            ActivePortAttempt::Connected(ws_url) => return Ok(ws_url),
+            ActivePortAttempt::AwaitingApproval(message) => return Err(message),
+            ActivePortAttempt::Skip => {}
         }
     }
 
@@ -1730,7 +1716,55 @@ enum ActivePortError {
     /// The handshake stayed open past the timeout: Chrome is holding it for
     /// the remote-debugging permission prompt.
     AwaitingApproval,
+    /// Direct WebSocket and HTTP discovery both failed. The TCP port may
+    /// still be accepting connections. Delete `DevToolsActivePort` only
+    /// when connect is refused (#2947).
     Unreachable(String),
+}
+
+#[derive(Debug)]
+enum ActivePortAttempt {
+    Connected(String),
+    AwaitingApproval(String),
+    Skip,
+}
+
+async fn try_active_port(dir: &Path) -> ActivePortAttempt {
+    let Some((port, ws_path)) = read_devtools_active_port(dir) else {
+        return ActivePortAttempt::Skip;
+    };
+
+    match resolve_cdp_from_active_port(port, &ws_path).await {
+        Ok(ws_url) => ActivePortAttempt::Connected(ws_url),
+        // Chrome is alive and still showing the permission prompt.
+        // Probing further would open another prompt (#1365).
+        Err(ActivePortError::AwaitingApproval) => ActivePortAttempt::AwaitingApproval(format!(
+            "Chrome is waiting for remote-debugging approval on port {}. Approve the prompt in Chrome and retry.",
+            port
+        )),
+        Err(ActivePortError::Unreachable(_)) => {
+            // Chrome can reject the handshake immediately while the port is
+            // still listening (no window, so no approval prompt). Only a
+            // refused TCP connect means the file is stale (#2947).
+            if devtools_port_refused(port).await {
+                let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
+            }
+            ActivePortAttempt::Skip
+        }
+    }
+}
+
+/// True only when a TCP connect to the DevTools port is refused.
+async fn devtools_port_refused(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 async fn resolve_cdp_from_active_port_within(
@@ -4476,6 +4510,53 @@ exec sleep 60
             "should fail when nothing is listening: {:?}",
             result
         );
+    }
+
+    fn write_devtools_active_port(dir: &Path, port: u16) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("DevToolsActivePort");
+        std::fs::write(&path, format!("{port}\n/devtools/browser/no-window\n")).unwrap();
+        path
+    }
+
+    /// Chrome with remote debugging on and no window accepts TCP, then drops
+    /// the handshake. The port file has to stay so other CDP clients can
+    /// still find it (#2947).
+    #[tokio::test]
+    async fn test_auto_connect_keeps_devtools_active_port_when_port_is_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+        let path = write_devtools_active_port(dir.path(), port);
+
+        let result = try_active_port(dir.path()).await;
+
+        assert!(matches!(result, ActivePortAttempt::Skip), "{result:?}");
+        assert!(path.exists(), "listening port must keep DevToolsActivePort");
+        server.abort();
+    }
+
+    /// A port that refuses TCP is a leftover file from a Chrome that exited.
+    #[tokio::test]
+    async fn test_auto_connect_removes_devtools_active_port_when_port_is_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let path = write_devtools_active_port(dir.path(), port);
+
+        let result = try_active_port(dir.path()).await;
+
+        assert!(matches!(result, ActivePortAttempt::Skip), "{result:?}");
+        assert!(!path.exists(), "dead port must remove DevToolsActivePort");
     }
 
     /// A handshake still held open when the timeout expires means Chrome is
