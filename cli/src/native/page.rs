@@ -492,7 +492,7 @@ impl<'a> Page<'a> {
     /// Whether a poll error should be retried until the wait deadline rather than failing at once.
     fn should_retry_wait_error(&self, error: &str) -> bool {
         match self {
-            Self::Cdp { .. } => is_transient_wait_error(error),
+            Self::Cdp { session, .. } => is_transient_wait_error(error, session, session),
             Self::Classic { .. } => !is_permanent_classic_wait_error(error),
             Self::Bidi(_) => false,
         }
@@ -693,6 +693,120 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "timed out");
+    }
+
+    /// Closing the tab detaches the page's own session. The wait must surface
+    /// that error at once instead of polling until the deadline (#2993).
+    #[tokio::test]
+    async fn poll_fails_at_once_when_the_page_session_detaches() {
+        let (client, _) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Runtime.evaluate") => Err("Target closed: CDP session top detached".to_string()),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut mgr = BrowserManager::for_test(client, "ws://mock".to_string());
+        mgr.add_page(PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "top".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        let mut page = Page::Cdp {
+            state: &mut state,
+            session: "top".into(),
+        };
+        let started = Instant::now();
+        let error = page
+            .poll(Probe::Bool("false"), 5_000, "Wait timed out after 5000ms")
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "closed tab waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            error,
+            "CDP error (Runtime.evaluate): Target closed: CDP session top detached"
+        );
+    }
+
+    /// An out-of-process frame session detaching is a target swap. The wait
+    /// re-resolves the frame and keeps polling instead of failing on that error.
+    #[tokio::test]
+    async fn poll_retries_when_an_oopif_session_detaches() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (client, calls) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("Page.getFrameTree") => {
+                let session = request["sessionId"].as_str().unwrap_or("");
+                if session == "oopif-sid" {
+                    Ok(json!({"frameTree": {
+                        "frame": {"id": "f1", "url": "https://frame.test/"}
+                    }}))
+                } else {
+                    Ok(json!({"frameTree": {
+                        "frame": {"id": "top", "url": "https://top.test/"},
+                        "childFrames": [{
+                            "frame": {"id": "f1", "parentId": "top", "url": "https://frame.test/"}
+                        }]
+                    }}))
+                }
+            }
+            Some("Runtime.evaluate") => {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("Target closed: CDP session oopif-sid detached".to_string())
+                } else {
+                    Ok(json!({"result": {"type": "object", "value": {"matched": true}}}))
+                }
+            }
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut mgr = BrowserManager::for_test(client, "ws://mock".to_string());
+        mgr.add_page(PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "top".to_string(),
+            session_id: "top".to_string(),
+            url: "https://top.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        state.active_frame_id = Some("f1".to_string());
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        let mut page = Page::Cdp {
+            state: &mut state,
+            session: "top".into(),
+        };
+        let started = Instant::now();
+        page.poll(Probe::Bool("false"), 5_000, "Wait timed out after 5000ms")
+            .await
+            .expect("oopif detach is retried");
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "oopif swap waited {:?}",
+            started.elapsed()
+        );
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        let first_session = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == "Runtime.evaluate")
+            .and_then(|request| request["sessionId"].as_str())
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(first_session, "oopif-sid");
     }
 
     /// Ref wait state predicates must share Chrome's exact `visible`/`hidden` rules with

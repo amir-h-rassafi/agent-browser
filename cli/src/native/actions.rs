@@ -12713,11 +12713,18 @@ pub(crate) fn is_transient_frame_nav_error(err: &str) -> bool {
         || err.contains("Inspected target navigated or closed")
 }
 
-/// Whether a poll failed because the document or the session hosting it went
-/// away, which a wait may recover from by re-resolving the frame.
-pub(crate) fn is_transient_wait_error(err: &str) -> bool {
+/// Whether a poll of `session_id` failed because the document or a child frame
+/// session went away, which a wait may recover from by re-resolving the frame.
+///
+/// `page_session_id` is the page's own top-level session. Detachment of that
+/// session is the tab or the browser going away, so the wait fails with the
+/// original error. Detachment of any other session is an out-of-process frame
+/// being swapped, and that stays transient.
+pub(crate) fn is_transient_wait_error(err: &str, session_id: &str, page_session_id: &str) -> bool {
+    if is_session_detached_error(err) {
+        return session_id != page_session_id;
+    }
     is_transient_frame_nav_error(err)
-        || is_session_detached_error(err)
         // A frame that is still loading or has just navigated has no default
         // context yet; the next poll resolves the context it has by then.
         || err.contains("Could not resolve the selected frame's execution context")
@@ -12821,14 +12828,16 @@ impl WaitScope {
     /// the ones it was polling went away, as when a cross-process navigation
     /// moves the frame to or from its own target. Returns false when the frame
     /// is gone from the page, so the caller can keep polling to its deadline.
-    async fn rebind(&mut self, state: &mut DaemonState) -> bool {
+    /// A detached page session is an error: the tab or browser is gone, and
+    /// another poll cannot find a host for it.
+    async fn rebind(&mut self, state: &mut DaemonState) -> Result<bool, String> {
         let Self::Frame {
             top_session_id,
             frame_id,
             ..
         } = self
         else {
-            return false;
+            return Ok(false);
         };
         let (top_session_id, frame_id) = (top_session_id.clone(), frame_id.clone());
         // Attachment changes for the frame arrive as events, so the tree a
@@ -12836,10 +12845,11 @@ impl WaitScope {
         let _ = state.drain_cdp_events_background().await;
         let host = match Self::frame_host(state, &top_session_id, &frame_id).await {
             Ok(Some(host)) => host,
-            _ => return false,
+            Err(err) if is_session_detached_error(&err) => return Err(err),
+            _ => return Ok(false),
         };
         *self = Self::from_host(state, &top_session_id, &frame_id, host);
-        true
+        Ok(true)
     }
 
     /// Evaluate `expression` once in the scope, bounding only read-only `Runtime.evaluate` calls
@@ -12875,16 +12885,18 @@ impl WaitScope {
                 match evaluated {
                     Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
                     Ok(None) => Ok(Poll::TimedOut),
-                    Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                    Err(err) if is_transient_wait_error(&err, session_id, session_id) => {
+                        Ok(Poll::Gone)
+                    }
                     Err(err) => Err(err),
                 }
             }
             Self::Frame {
+                top_session_id,
                 host_session_id,
                 frame_id,
                 dedicated,
                 context_id,
-                ..
             } => {
                 if *dedicated {
                     let evaluated = {
@@ -12898,7 +12910,11 @@ impl WaitScope {
                     return match evaluated {
                         Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
                         Ok(None) => Ok(Poll::TimedOut),
-                        Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                        Err(err)
+                            if is_transient_wait_error(&err, host_session_id, top_session_id) =>
+                        {
+                            Ok(Poll::Gone)
+                        }
                         Err(err) => Err(err),
                     };
                 }
@@ -12917,7 +12933,11 @@ impl WaitScope {
                         }
                         Ok(None) => return Ok(Poll::TimedOut),
                         Err(err) if err.contains("Cannot find context") => *context_id = None,
-                        Err(err) if is_transient_wait_error(&err) => *context_id = None,
+                        Err(err)
+                            if is_transient_wait_error(&err, host_session_id, top_session_id) =>
+                        {
+                            *context_id = None
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -12928,7 +12948,9 @@ impl WaitScope {
                 };
                 let fresh = match resolved {
                     Ok(id) => id,
-                    Err(err) if is_transient_wait_error(&err) => return Ok(Poll::Gone),
+                    Err(err) if is_transient_wait_error(&err, host_session_id, top_session_id) => {
+                        return Ok(Poll::Gone);
+                    }
                     Err(err) => return Err(err),
                 };
                 let _ = state
@@ -12950,7 +12972,7 @@ impl WaitScope {
                         *context_id = None;
                         Ok(Poll::Gone)
                     }
-                    Err(err) if is_transient_wait_error(&err) => {
+                    Err(err) if is_transient_wait_error(&err, host_session_id, top_session_id) => {
                         *context_id = None;
                         Ok(Poll::Gone)
                     }
@@ -12963,7 +12985,7 @@ impl WaitScope {
 
 /// One poll that re-resolves the selected frame when the session or document
 /// hosting it went away, so a wait survives a frame that moved between
-/// processes mid-wait.
+/// processes mid-wait. Detachment of the page's own session is not re-resolved.
 pub(crate) async fn poll_scope_once(
     state: &mut DaemonState,
     scope: &mut WaitScope,
@@ -12972,7 +12994,7 @@ pub(crate) async fn poll_scope_once(
 ) -> Result<Poll, String> {
     match scope.evaluate(state, expression, deadline).await? {
         Poll::Gone => {
-            if scope.rebind(state).await {
+            if scope.rebind(state).await? {
                 scope.evaluate(state, expression, deadline).await
             } else {
                 Ok(Poll::Gone)
@@ -38821,20 +38843,51 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         use super::is_transient_wait_error;
 
         assert!(is_transient_wait_error(
-            "Could not resolve the selected frame's execution context"
+            "Could not resolve the selected frame's execution context",
+            "oopif-sid",
+            "top",
         ));
         assert!(is_transient_wait_error(
-            "CDP error (Runtime.evaluate): Execution context was destroyed."
+            "CDP error (Runtime.evaluate): Execution context was destroyed.",
+            "top",
+            "top",
+        ));
+        // A child frame session can vanish while Chrome swaps its target.
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Session with given id not found",
+            "oopif-sid",
+            "top",
         ));
         assert!(is_transient_wait_error(
-            "CDP error (Runtime.evaluate): Session with given id not found"
-        ));
-        assert!(is_transient_wait_error(
-            "CDP error (Runtime.evaluate): No frame for given id found"
+            "CDP error (Runtime.evaluate): No frame for given id found",
+            "top",
+            "top",
         ));
         assert!(!is_transient_wait_error(
-            "CDP error (Runtime.evaluate): Cannot read properties of null"
+            "CDP error (Runtime.evaluate): Cannot read properties of null",
+            "top",
+            "top",
         ));
+    }
+
+    /// The page session detaching is the tab or browser going away, so it fails
+    /// the wait. An out-of-process frame session detaching is still a swap the
+    /// wait can recover from (#2993).
+    #[test]
+    fn test_page_session_detach_is_fatal_and_oopif_detach_is_transient() {
+        use super::is_transient_wait_error;
+
+        let page_closed = "CDP error (Runtime.evaluate): Target closed: CDP session top detached";
+        let page_missing = "CDP error (Runtime.evaluate): Session with given id not found";
+        let oopif_closed =
+            "CDP error (Runtime.evaluate): Target closed: CDP session oopif-sid detached";
+
+        assert!(!is_transient_wait_error(page_closed, "top", "top"));
+        assert!(!is_transient_wait_error(page_missing, "top", "top"));
+        assert!(is_transient_wait_error(oopif_closed, "oopif-sid", "top"));
+        assert!(is_transient_wait_error(page_missing, "oopif-sid", "top"));
+        // The same Target closed text is fatal when that command ran on the page.
+        assert!(!is_transient_wait_error(oopif_closed, "top", "top"));
     }
 
     #[test]
@@ -38993,7 +39046,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .frame_contexts
             .insert(("top".to_string(), "f1".to_string()), 42);
         assert!(
-            scope.rebind(&mut state).await,
+            scope.rebind(&mut state).await.expect("rebind"),
             "the frame is still attached"
         );
         assert_eq!(
@@ -39012,7 +39065,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state
             .iframe_sessions
             .insert("f1".to_string(), "oopif-sid".to_string());
-        assert!(scope.rebind(&mut state).await);
+        assert!(scope.rebind(&mut state).await.expect("rebind"));
         assert_eq!(
             frame_scope(&scope),
             (
@@ -39084,7 +39137,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .expect("the oopif resolves from the page frame tree");
 
         state.iframe_sessions.clear();
-        assert!(!scope.rebind(&mut state).await);
+        assert!(!scope.rebind(&mut state).await.expect("rebind"));
 
         server.abort();
     }
