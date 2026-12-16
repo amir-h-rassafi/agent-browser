@@ -1737,6 +1737,15 @@ fn forward_security_globals(flags: &Flags) {
     }
 }
 
+/// How long the daemon waits for runtime threads after `run_daemon` returns.
+const DAEMON_RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stops the daemon runtime without waiting forever for a thread that never
+/// returns. Worker threads run on the blocking pool, so this bound covers both.
+fn shutdown_daemon_runtime(rt: tokio::runtime::Runtime, timeout: std::time::Duration) {
+    rt.shutdown_timeout(timeout);
+}
+
 fn main() {
     // Rust ignores SIGPIPE by default, causing println! to panic on broken pipes.
     // Reset to SIG_DFL so the OS terminates the process cleanly instead.
@@ -1769,6 +1778,10 @@ fn main() {
         tls::configure_process_from_env();
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(native::daemon::run_daemon(&session));
+        // Session files are already gone. Dropping the runtime waits with no
+        // limit for worker and blocking-pool threads, so a stuck Chrome wait
+        // or CDP send would leave a process nothing else can see or stop.
+        shutdown_daemon_runtime(rt, DAEMON_RUNTIME_SHUTDOWN);
         return;
     }
 
@@ -2765,6 +2778,36 @@ fn batch_parse_error_result(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn daemon_runtime_shutdown_returns_while_a_blocking_task_is_stuck() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking task started");
+
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        super::shutdown_daemon_runtime(rt, timeout);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= timeout.saturating_sub(Duration::from_millis(50)),
+            "shutdown returned in {elapsed:?}, before the bound"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "shutdown took {elapsed:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn relative_state_paths_keep_parent_components() {
